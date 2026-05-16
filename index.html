@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Accountability Guy</title>
+  <style>
+    :root { font-family: Arial, sans-serif; }
+    body { margin: 0; background: #10131a; color: #f1f5f9; }
+    .app { max-width: 760px; margin: 0 auto; padding: 24px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    button, input, textarea { font: inherit; }
+    button { background:#1e293b; color:#fff; border:1px solid #334155; border-radius:8px; padding:10px 14px; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .primary { background:#0ea5e9; border-color:#0ea5e9; color:#001018; font-weight:700; }
+    .timer-wrap { display:grid; justify-items:center; margin: 20px 0; }
+    .timer { font-size: 56px; margin: 8px 0; font-variant-numeric: tabular-nums; }
+    .phase { font-size: 20px; opacity:.9; }
+    .stats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:12px; }
+    .card { background:#0f172a; border:1px solid #1e293b; border-radius:10px; padding:12px; }
+    #message { min-height:24px; margin:10px 0; color:#cbd5e1; }
+    .progress-ring { width:180px; height:180px; transform: rotate(-90deg); }
+    .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.5); display:none; align-items:center; justify-content:center; }
+    .modal-backdrop.open { display:flex; }
+    .modal { background:#0f172a; padding:16px; border-radius:12px; width:min(520px,92vw); }
+    ul { padding-left: 18px; }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <h1>Accountability Guy</h1>
+    <div class="row">
+      <label for="focusMinutesInput">Focus minutes</label>
+      <input id="focusMinutesInput" type="number" min="30" max="120" step="1" aria-label="Focus duration in minutes" />
+      <button id="muteBtn" aria-label="Toggle voice reminders">🔊</button>
+    </div>
+
+    <section class="timer-wrap" aria-live="polite">
+      <svg class="progress-ring" viewBox="0 0 120 120" aria-hidden="true">
+        <circle cx="60" cy="60" r="52" stroke="#334155" stroke-width="8" fill="none"></circle>
+        <circle id="progressCircle" cx="60" cy="60" r="52" stroke="#22d3ee" stroke-width="8" fill="none" stroke-linecap="round"></circle>
+      </svg>
+      <div id="phaseLabel" class="phase"></div>
+      <div id="timerText" class="timer">60:00</div>
+    </section>
+
+    <div class="row">
+      <button id="startBtn" class="primary" aria-label="Start or resume timer">Start</button>
+      <button id="pauseBtn" aria-label="Pause timer">Pause</button>
+      <button id="resetBtn" aria-label="Reset current phase timer">Reset</button>
+      <button id="distractBtn" aria-label="Log a distraction">⋯</button>
+    </div>
+
+    <p id="message" role="status"></p>
+
+    <section class="stats">
+      <div class="card">Sessions today: <strong id="sessionsToday">0</strong></div>
+      <div class="card">Focus minutes today: <strong id="minutesToday">0</strong></div>
+      <div class="card">Cycle count: <strong id="cycleCount">0</strong></div>
+      <div class="card">Distractions this session: <strong id="distractionsSession">0</strong></div>
+      <div class="card">Distractions today: <strong id="distractionsToday">0</strong></div>
+    </section>
+
+    <section class="card" style="margin-top:12px;">
+      <h2>Today's Notes</h2>
+      <ul id="notesList"></ul>
+    </section>
+  </main>
+
+  <div id="reflectionModal" class="modal-backdrop" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reflectionTitle">
+      <h2 id="reflectionTitle">Quick Reflection</h2>
+      <p>What worked in this focus block?</p>
+      <textarea id="reflectionInput" rows="4" style="width:100%;" aria-label="Reflection note"></textarea>
+      <div class="row" style="margin-top:12px;">
+        <button id="saveReflectionBtn" class="primary" aria-label="Save reflection note">Save Note</button>
+        <button id="skipReflectionBtn" aria-label="Skip reflection">Skip</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // 1. Constants
+  const PHASES = { focus: 'focus', shortBreak: 'shortBreak', longBreak: 'longBreak' };
+  const DEFAULT_FOCUS_MINUTES = 60;
+  const MIN_FOCUS_MINUTES = 30;
+  const MAX_FOCUS_MINUTES = 120;
+  const SHORT_BREAK_MINUTES = 5;
+  const LONG_BREAK_MINUTES = 15;
+  const SESSIONS_PER_LONG_BREAK = 4;
+  const STORAGE_KEYS = {
+    isMuted: 'ag_isMuted',
+    selectedFocusMinutes: 'ag_selectedFocusMinutes',
+    completedFocusSessionsToday: 'ag_completedFocusSessionsToday',
+    completedFocusMinutesToday: 'ag_completedFocusMinutesToday',
+    distractionsToday: 'ag_distractionsToday',
+    todayNotes: 'ag_todayNotes',
+    lastActiveDate: 'ag_lastActiveDate'
+  };
+
+  // 2. State
+  const appState = {
+    currentPhase: PHASES.focus,
+    selectedFocusMinutes: DEFAULT_FOCUS_MINUTES,
+    phaseDurationMs: DEFAULT_FOCUS_MINUTES * 60_000,
+    remainingMs: DEFAULT_FOCUS_MINUTES * 60_000,
+    phaseStartedAt: null,
+    phaseExpectedEndAt: null,
+    pausedAt: null,
+    isRunning: false,
+    completedFocusSessionsToday: 0,
+    completedFocusMinutesToday: 0,
+    completedFocusSessionsInCycle: 0,
+    distractionsThisSession: 0,
+    distractionsToday: 0,
+    isMuted: false,
+    todayNotes: [],
+    lastActiveDate: null,
+    userHasInteracted: false,
+    message: '',
+    rafId: null,
+    lastFocusedElement: null,
+    isReflectionOpen: false
+  };
+
+  const els = {
+    timerText: document.getElementById('timerText'), phaseLabel: document.getElementById('phaseLabel'), progressCircle: document.getElementById('progressCircle'),
+    focusMinutesInput: document.getElementById('focusMinutesInput'), startBtn: document.getElementById('startBtn'), pauseBtn: document.getElementById('pauseBtn'), resetBtn: document.getElementById('resetBtn'),
+    distractBtn: document.getElementById('distractBtn'), muteBtn: document.getElementById('muteBtn'), message: document.getElementById('message'), sessionsToday: document.getElementById('sessionsToday'),
+    minutesToday: document.getElementById('minutesToday'), cycleCount: document.getElementById('cycleCount'), distractionsSession: document.getElementById('distractionsSession'),
+    distractionsToday: document.getElementById('distractionsToday'), notesList: document.getElementById('notesList'), reflectionModal: document.getElementById('reflectionModal'),
+    reflectionInput: document.getElementById('reflectionInput'), saveReflectionBtn: document.getElementById('saveReflectionBtn'), skipReflectionBtn: document.getElementById('skipReflectionBtn')
+  };
+
+  // 3. Storage helpers
+  function safeGet(key, fallback = null) { try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); } catch { return fallback; } }
+  function safeSet(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; } }
+  function safeRemove(key) { try { localStorage.removeItem(key); return true; } catch { return false; } }
+
+  // 4. Date/daily reset helpers
+  function getTodayKey() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
+  function loadPersistedState() {
+    appState.isMuted = !!safeGet(STORAGE_KEYS.isMuted, false);
+    const focusMins = Number(safeGet(STORAGE_KEYS.selectedFocusMinutes, DEFAULT_FOCUS_MINUTES));
+    appState.selectedFocusMinutes = Number.isFinite(focusMins) ? Math.min(MAX_FOCUS_MINUTES, Math.max(MIN_FOCUS_MINUTES, focusMins)) : DEFAULT_FOCUS_MINUTES;
+    appState.lastActiveDate = safeGet(STORAGE_KEYS.lastActiveDate, null);
+
+    const today = getTodayKey();
+    if (appState.lastActiveDate !== today) {
+      appState.completedFocusSessionsToday = 0; appState.completedFocusMinutesToday = 0; appState.distractionsToday = 0; appState.todayNotes = [];
+    } else {
+      appState.completedFocusSessionsToday = Number(safeGet(STORAGE_KEYS.completedFocusSessionsToday, 0)) || 0;
+      appState.completedFocusMinutesToday = Number(safeGet(STORAGE_KEYS.completedFocusMinutesToday, 0)) || 0;
+      appState.distractionsToday = Number(safeGet(STORAGE_KEYS.distractionsToday, 0)) || 0;
+      appState.todayNotes = safeGet(STORAGE_KEYS.todayNotes, []);
+    }
+    appState.lastActiveDate = today;
+    persistDailyState();
+    setPhase(PHASES.focus, appState.selectedFocusMinutes * 60_000, false);
+  }
+
+  // 5. Timer engine
+  function computeRemainingMs() {
+    if (!appState.isRunning || appState.phaseExpectedEndAt === null) return appState.remainingMs;
+    return Math.max(0, appState.phaseExpectedEndAt - Date.now());
+  }
+  function stopLoop() { if (appState.rafId !== null) { cancelAnimationFrame(appState.rafId); appState.rafId = null; } }
+  function tick() {
+    if (!appState.isRunning) return;
+    const remaining = computeRemainingMs();
+    appState.remainingMs = remaining;
+    if (remaining <= 0) { completePhase(); return; }
+    render();
+    appState.rafId = requestAnimationFrame(tick);
+  }
+  function startOrResumeTimer() {
+    if (appState.isRunning) return;
+    appState.isRunning = true;
+    appState.pausedAt = null;
+    appState.phaseStartedAt = Date.now();
+    appState.phaseExpectedEndAt = appState.phaseStartedAt + appState.remainingMs;
+    stopLoop();
+    appState.rafId = requestAnimationFrame(tick);
+  }
+  function pauseTimer() {
+    if (!appState.isRunning) return;
+    appState.remainingMs = computeRemainingMs();
+    appState.pausedAt = Date.now();
+    appState.isRunning = false;
+    stopLoop();
+    render();
+  }
+  function resetCurrentPhase() {
+    appState.isRunning = false;
+    stopLoop();
+    appState.pausedAt = null;
+    const ms = appState.currentPhase === PHASES.focus ? appState.selectedFocusMinutes * 60_000 : appState.currentPhase === PHASES.shortBreak ? SHORT_BREAK_MINUTES * 60_000 : LONG_BREAK_MINUTES * 60_000;
+    appState.phaseDurationMs = ms;
+    appState.remainingMs = ms;
+    appState.phaseStartedAt = null;
+    appState.phaseExpectedEndAt = null;
+    render();
+  }
+
+  // 6. Phase transition logic
+  function setPhase(phase, durationMs, resetDistractions) {
+    appState.currentPhase = phase;
+    appState.phaseDurationMs = durationMs;
+    appState.remainingMs = durationMs;
+    appState.phaseStartedAt = null;
+    appState.phaseExpectedEndAt = null;
+    appState.pausedAt = null;
+    if (resetDistractions) appState.distractionsThisSession = 0;
+  }
+  function completePhase() {
+    stopLoop();
+    appState.isRunning = false;
+    appState.remainingMs = 0;
+
+    if (appState.currentPhase === PHASES.focus) {
+      appState.completedFocusSessionsToday += 1;
+      appState.completedFocusMinutesToday += appState.selectedFocusMinutes;
+      appState.completedFocusSessionsInCycle += 1;
+      persistDailyState();
+      appState.message = 'Focus complete. Great work.';
+      speak('Focus complete. Great work.');
+      openReflectionModal();
+      const isLong = appState.completedFocusSessionsInCycle % SESSIONS_PER_LONG_BREAK === 0;
+      setPhase(isLong ? PHASES.longBreak : PHASES.shortBreak, (isLong ? LONG_BREAK_MINUTES : SHORT_BREAK_MINUTES) * 60_000, true);
+      startOrResumeTimer();
+    } else {
+      setPhase(PHASES.focus, appState.selectedFocusMinutes * 60_000, true);
+      appState.message = 'Break is over. Get back to work.';
+      speak('Break is over. Get back to work.');
+    }
+    render();
+  }
+
+  // 7. Speech/reminder logic
+  function speak(message) {
+    try {
+      if (appState.isMuted || !appState.userHasInteracted || !('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(message);
+      window.speechSynthesis.speak(u);
+    } catch {}
+  }
+
+  // 8. Distraction logic
+  function logDistraction() {
+    appState.distractionsThisSession += 1;
+    appState.distractionsToday += 1;
+    appState.message = 'Noted. Take one breath and return to the next action.';
+    speak(appState.message);
+    persistDailyState();
+    render();
+  }
+
+  // 9. Reflection/note logic
+  function openReflectionModal() {
+    appState.isReflectionOpen = true;
+    appState.lastFocusedElement = document.activeElement;
+    els.reflectionModal.classList.add('open');
+    els.reflectionModal.setAttribute('aria-hidden', 'false');
+    els.reflectionInput.value = '';
+    setTimeout(() => els.reflectionInput.focus(), 0);
+  }
+  function closeReflectionModal() {
+    appState.isReflectionOpen = false;
+    els.reflectionModal.classList.remove('open');
+    els.reflectionModal.setAttribute('aria-hidden', 'true');
+    if (appState.lastFocusedElement && typeof appState.lastFocusedElement.focus === 'function') appState.lastFocusedElement.focus();
+  }
+  function saveReflectionNote() {
+    const text = els.reflectionInput.value.trim();
+    if (text) {
+      appState.todayNotes.unshift({ timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), focusMinutes: appState.selectedFocusMinutes, text });
+      persistDailyState();
+    }
+    closeReflectionModal();
+    render();
+  }
+
+  // 10. UI rendering
+  function formatMs(ms) { const s = Math.ceil(ms/1000); const m = Math.floor(s/60); const r = s%60; return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`; }
+  function phaseLabel(p) { return p === PHASES.focus ? 'Focus' : p === PHASES.shortBreak ? 'Short Break' : 'Long Break'; }
+  function render() {
+    const liveRemaining = computeRemainingMs();
+    els.timerText.textContent = formatMs(liveRemaining);
+    els.phaseLabel.textContent = phaseLabel(appState.currentPhase);
+    const ratio = appState.phaseDurationMs ? liveRemaining / appState.phaseDurationMs : 0;
+    const circ = 2 * Math.PI * 52;
+    els.progressCircle.style.strokeDasharray = `${circ}`;
+    els.progressCircle.style.strokeDashoffset = `${circ * (1 - ratio)}`;
+    els.startBtn.disabled = appState.isRunning;
+    els.pauseBtn.disabled = !appState.isRunning;
+    els.focusMinutesInput.disabled = appState.currentPhase === PHASES.focus && appState.isRunning;
+    els.focusMinutesInput.value = String(appState.selectedFocusMinutes);
+    els.sessionsToday.textContent = String(appState.completedFocusSessionsToday);
+    els.minutesToday.textContent = String(appState.completedFocusMinutesToday);
+    els.cycleCount.textContent = String(appState.completedFocusSessionsInCycle);
+    els.distractionsSession.textContent = String(appState.distractionsThisSession);
+    els.distractionsToday.textContent = String(appState.distractionsToday);
+    els.message.textContent = appState.message;
+    els.muteBtn.textContent = appState.isMuted ? '🔇' : '🔊';
+    els.notesList.innerHTML = appState.todayNotes.map(n => `<li><strong>${n.timestamp}</strong> (${n.focusMinutes}m) - ${n.text.replace(/[<>]/g,'')}</li>`).join('') || '<li>No notes yet.</li>';
+  }
+
+  // 11. Event listeners
+  document.addEventListener('click', () => { appState.userHasInteracted = true; }, { once: true });
+  els.startBtn.addEventListener('click', () => {
+    appState.userHasInteracted = true;
+    startOrResumeTimer();
+    if (appState.currentPhase === PHASES.focus) speak('Focus session started.');
+    render();
+  });
+  els.pauseBtn.addEventListener('click', pauseTimer);
+  els.resetBtn.addEventListener('click', resetCurrentPhase);
+  els.muteBtn.addEventListener('click', () => {
+    appState.isMuted = !appState.isMuted;
+    if (appState.isMuted && 'speechSynthesis' in window) { try { window.speechSynthesis.cancel(); } catch {} }
+    safeSet(STORAGE_KEYS.isMuted, appState.isMuted);
+    render();
+  });
+  els.distractBtn.addEventListener('click', logDistraction);
+  els.focusMinutesInput.addEventListener('change', () => {
+    if (appState.currentPhase === PHASES.focus && appState.isRunning) { render(); return; }
+    const val = Number(els.focusMinutesInput.value);
+    const next = Number.isFinite(val) ? Math.max(MIN_FOCUS_MINUTES, Math.min(MAX_FOCUS_MINUTES, val)) : DEFAULT_FOCUS_MINUTES;
+    appState.selectedFocusMinutes = next;
+    safeSet(STORAGE_KEYS.selectedFocusMinutes, next);
+    if (appState.currentPhase === PHASES.focus && !appState.isRunning) resetCurrentPhase(); else render();
+  });
+  els.saveReflectionBtn.addEventListener('click', saveReflectionNote);
+  els.skipReflectionBtn.addEventListener('click', () => { closeReflectionModal(); render(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && appState.isReflectionOpen) { closeReflectionModal(); render(); } });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && appState.isRunning) {
+      appState.remainingMs = computeRemainingMs();
+      if (appState.remainingMs <= 0) completePhase();
+      else render();
+    }
+  });
+
+  // 12. App initialization
+  function persistDailyState() {
+    safeSet(STORAGE_KEYS.completedFocusSessionsToday, appState.completedFocusSessionsToday);
+    safeSet(STORAGE_KEYS.completedFocusMinutesToday, appState.completedFocusMinutesToday);
+    safeSet(STORAGE_KEYS.distractionsToday, appState.distractionsToday);
+    safeSet(STORAGE_KEYS.todayNotes, appState.todayNotes);
+    safeSet(STORAGE_KEYS.lastActiveDate, appState.lastActiveDate);
+    safeSet(STORAGE_KEYS.selectedFocusMinutes, appState.selectedFocusMinutes);
+    safeSet(STORAGE_KEYS.isMuted, appState.isMuted);
+  }
+
+  loadPersistedState();
+  render();
+})();
+</script>
+</body>
+</html>
